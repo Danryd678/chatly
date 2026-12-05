@@ -1139,7 +1139,9 @@ function base64ByteLength(b64) {
 }
 
 // Normalise the rich-content fields shared by 1:1 "send" and "group-message".
-// Returns null when the payload is invalid.
+// Returns the normalised content, null when the payload is invalid, or a
+// rejection string ('too_large' | 'invalid_ttl') the caller turns into a
+// visible {type:'error'} frame instead of silently dropping the send.
 function parseRichContent(msg) {
   const kind = ['text', 'image', 'audio', 'location'].includes(msg.kind) ? msg.kind : 'text';
   let body = typeof msg.text === 'string' ? msg.text.trim() : '';
@@ -1150,7 +1152,7 @@ function parseRichContent(msg) {
   if (msg.ttl != null) {
     const t = Number(msg.ttl);
     if (Number.isInteger(t) && t > 0 && t <= MAX_TTL_SECONDS) ttl = t;
-    else if (msg.ttl !== undefined) return null; // invalid ttl → reject
+    else if (msg.ttl !== undefined) return 'invalid_ttl'; // over the 7-day cap → reject visibly
   }
 
   if (kind === 'text') {
@@ -3894,10 +3896,19 @@ wss.on('connection', async (ws, req) => {
 
       const content = parseRichContent(msg);
       if (content === 'too_large') {
-        ws.send(JSON.stringify({ type: 'error', error: 'too_large' }));
+        ws.send(JSON.stringify({ type: 'error', error: 'too_large', tempId: msg.tempId || null }));
         return;
       }
-      if (!content) return;
+      // v8.3.1: never silently drop a rejected send — the client marks the
+      // bubble failed instead of waiting forever for an ack that never comes.
+      if (content === 'invalid_ttl') {
+        ws.send(JSON.stringify({ type: 'error', error: 'invalid_ttl', tempId: msg.tempId || null }));
+        return;
+      }
+      if (!content) {
+        ws.send(JSON.stringify({ type: 'error', error: 'invalid_message', tempId: msg.tempId || null }));
+        return;
+      }
       // v6.7: replies — pass through; insertMessage validates the quoted message.
       if (msg.replyTo != null) content.replyTo = msg.replyTo;
       // v6.8: voice note duration passthrough (clamped inside insertMessage).
@@ -4051,10 +4062,18 @@ wss.on('connection', async (ws, req) => {
 
       const content = parseRichContent(msg);
       if (content === 'too_large') {
-        ws.send(JSON.stringify({ type: 'error', error: 'too_large' }));
+        ws.send(JSON.stringify({ type: 'error', error: 'too_large', tempId: msg.tempId || null }));
         return;
       }
-      if (!content) return;
+      // v8.3.1: never silently drop a rejected send (see the 1:1 handler above).
+      if (content === 'invalid_ttl') {
+        ws.send(JSON.stringify({ type: 'error', error: 'invalid_ttl', tempId: msg.tempId || null }));
+        return;
+      }
+      if (!content) {
+        ws.send(JSON.stringify({ type: 'error', error: 'invalid_message', tempId: msg.tempId || null }));
+        return;
+      }
       // v7.1: replies + voice duration passthrough for group messages.
       if (msg.replyTo != null) content.replyTo = msg.replyTo;
       if (content.kind === 'audio' && Number.isInteger(msg.durationSec)) content.durationSec = msg.durationSec;

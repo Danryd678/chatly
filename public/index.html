@@ -15,13 +15,22 @@
 <body>
   <div id="app">
 
+    <!-- Splash — v8.3.1: brief brand screen like the Android splash, shown
+         while the session check runs, then the app routes to chats/login. -->
+    <section id="view-splash" class="view">
+      <div class="splash-tile">💬</div>
+      <div class="logo splash-word">Chat<span class="logo-ly">ly</span></div>
+      <p class="splash-tag">A simple, private messenger you host yourself.</p>
+      <p class="splash-foot">from ryder</p>
+    </section>
+
     <!-- Auth view — v8.3: email + password, trusted device.
          Same device: password only, no code. New device: 6-digit code
          sent to the email after the password. No social logins, ever. -->
-    <section id="view-auth" class="view">
+    <section id="view-auth" class="view" hidden>
       <div class="auth-card">
         <div class="auth-tile">💬</div>
-        <h1 class="logo">Chatly</h1>
+        <h1 class="logo">Chat<span class="logo-ly">ly</span></h1>
         <p class="tagline">A simple, private messenger you host yourself.</p>
 
         <div id="auth-step-login" class="auth-step">
@@ -29,20 +38,31 @@
           <p>Log in with your email and password.</p>
           <form id="form-auth-login" autocomplete="on">
             <div id="form-auth">
-              <input id="input-login" type="text" placeholder="Email or username"
-                     autocomplete="username" required />
-              <input id="input-password" type="password" placeholder="Password"
-                     autocomplete="current-password" required />
+              <div class="field-group">
+                <label class="field-label" for="input-login">Email or username</label>
+                <div class="field">
+                  <span class="field-icon" aria-hidden="true">✉️</span>
+                  <input id="input-login" type="text" placeholder="Email or username"
+                         autocomplete="username" required />
+                </div>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="input-password">Password</label>
+                <div class="field">
+                  <span class="field-icon" aria-hidden="true">🔒</span>
+                  <input id="input-password" type="password" placeholder="Password"
+                         autocomplete="current-password" required />
+                  <button type="button" id="toggle-password" class="field-eye" aria-label="Show password">👁</button>
+                </div>
+              </div>
               <button type="submit" id="btn-login" class="btn-primary">Log in</button>
             </div>
           </form>
-          <p style="margin-top:14px">
+          <div class="auth-links">
             <button type="button" id="btn-show-setpw" class="auth-link">Set up a password</button>
-            ·
             <button type="button" id="btn-show-reset" class="auth-link">Forgot password?</button>
-            ·
             <button type="button" id="btn-show-signup" class="auth-link">Create account</button>
-          </p>
+          </div>
         </div>
 
         <div id="auth-step-code" class="auth-step" hidden>
@@ -55,11 +75,10 @@
               <button type="submit" id="btn-verify" class="btn-primary" style="width:100%;margin-top:10px">Verify &amp; sign in</button>
             </div>
           </form>
-          <p style="margin-top:14px">
+          <div class="auth-links">
             <button type="button" id="btn-resend" class="auth-link">Resend code</button>
-            ·
             <button type="button" id="btn-change-email" class="auth-link">Back to log in</button>
-          </p>
+          </div>
         </div>
 
         <div id="auth-step-setpw" class="auth-step" hidden>
@@ -138,14 +157,14 @@
         </div>
 
         <p id="auth-error" class="error" hidden></p>
-        <p class="auth-note">By signing in you agree to use Chatly kindly.<br />Email + password sign-in. No social logins.</p>
+        <p class="auth-note">By signing in you agree to use Chatly kindly. Email + password sign-in. No social logins.</p>
       </div>
     </section>
 
     <!-- Chat list view -->
     <section id="view-chats" class="view" hidden>
       <header class="topbar">
-        <span class="logo small">Chatly</span>
+        <span class="logo small">Chat<span class="logo-ly">ly</span></span>
         <div class="topbar-actions">
           <button id="btn-status" class="icon-btn" title="Status" aria-label="Status">◉</button>
           <button id="btn-msgsearch" class="icon-btn" title="Search messages" aria-label="Search messages">🔍</button>

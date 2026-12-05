@@ -34,6 +34,11 @@ const state = {
   convoHitIdx: 0,
   lastAddedName: null,  // v8.3: name just added to a group (history notice)
   schedTimer: null,     // v8.3: scheduled-message ticker
+  outbox: [],           // v8.3.1: payloads queued while the socket is (re)connecting
+  pendingAcks: new Map(), // v8.3.1: tempId -> ack-watchdog timer id
+  pendingMsgs: {},      // v8.3.1: convo key -> optimistic messages not yet acked
+  sessionExpired: false, // v8.3.1: set when the server says the session is gone
+  splashDone: false,    // v8.3.1: splash shows only on the first boot
 };
 
 // v7.1: message scope for the active conversation ('group' inside a group chat).
@@ -55,6 +60,12 @@ async function api(path, opts = {}) {
   let data = {};
   try { data = await res.json(); } catch { /* empty body */ }
   if (!res.ok) {
+    if (res.status === 401 && state.me) {
+      // v8.3.1: session expired (sessions live 7 days) — stop looping
+      // silently and take her to the login screen with a plain message.
+      state.sessionExpired = true;
+      showLoginExpired();
+    }
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.data = data; // v8.3: lets auth handlers read fields like `email` on errors
     throw err;
@@ -431,18 +442,51 @@ for (const btn of document.querySelectorAll('.btn-back-login')) {
   btn.onclick = () => showAuthStep('login');
 }
 
+// v8.3.1: the session is gone (expired / logged out elsewhere). Stop the
+// socket reconnect loop and show the login screen with a plain message
+// instead of reconnecting forever in silence.
+function showLoginExpired() {
+  clearSendState();
+  clearTimeout(state.wsTimer);
+  state.wsTimer = null;
+  if (state.ws) { try { state.ws.close(); } catch {} state.ws = null; }
+  clearInterval(state.schedTimer);
+  state.schedTimer = null;
+  state.me = null;
+  state.meExtra = null;
+  state.active = null;
+  show('view-auth');
+  showAuthStep('login');
+  authError('Your session expired — please log in again.');
+}
+
 // ---------------------------------------------------------------- boot
 
 async function boot() {
+  const firstBoot = !state.splashDone;
+  state.splashDone = true;
+  const t0 = Date.now();
+  // v8.3.1: keep the splash up at least briefly on first load so it reads
+  // as a splash, not a flicker.
+  const splashWait = async () => {
+    if (!firstBoot) return;
+    const left = 900 - (Date.now() - t0);
+    if (left > 0) await new Promise((r) => setTimeout(r, left));
+  };
   try {
     const data = await api('/api/me');
     state.me = data.user;
     state.meExtra = data;
   } catch {
+    await splashWait();
+    const wasExpired = state.sessionExpired;
+    state.sessionExpired = false;
     show('view-auth');
     showAuthStep('login');
+    if (wasExpired) authError('Your session expired — please log in again.');
     return;
   }
+  await splashWait();
   show('view-chats');
   renderCachedChats(); // v8.3: cached list paints instantly, then refresh below
   connectWs();
@@ -489,6 +533,7 @@ function connectWs() {
     state.wsDelay = 1000; // v8.3: backoff resets on a good connect
     $('conn-banner').hidden = true;
     $('conn-banner-convo').hidden = true;
+    flushOutbox(); // v8.3.1: send anything queued while the socket was down
     // re-sync state after (re)connect
     loadChats();
     loadGroups(); // v7.1
@@ -497,7 +542,14 @@ function connectWs() {
       else openChat(state.active.partnerId, state.active.username);
     }
   };
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
+    if (ev && ev.code === 4401) {
+      // v8.3.1: session expired — don't reconnect forever; go to login.
+      state.sessionExpired = true;
+      showLoginExpired();
+      return;
+    }
+    if (!state.me) return; // logged out — no reconnect loop
     $('conn-banner').hidden = false;
     $('conn-banner-convo').hidden = false;
     // v8.3: exponential backoff with jitter: 1s, 2s, 4s, 8s … capped at 15s
@@ -521,6 +573,107 @@ function wsSend(obj) {
   }
   return false;
 }
+
+// ---- v8.3.1: send reliability (outbox + ack watchdog) ----
+// Cold Faable starts: the socket is still connecting when she hits send.
+// Old behaviour sent once and threw the message away. Now the payload is
+// queued, flushed the moment the socket opens, and watched: if no 'sent'
+// ack arrives within 15s the bubble is marked failed (dimmed, "not sent")
+// instead of looking sent forever.
+const ACK_TIMEOUT_MS = 15000;
+
+function pendingKeyFor(active) {
+  if (!active) return null;
+  return active.kind === 'group' ? 'group:' + active.groupId : 'dm:' + active.partnerId;
+}
+function pendingFor(active) {
+  const k = pendingKeyFor(active);
+  return (k && state.pendingMsgs[k]) || [];
+}
+function rememberPending(active, m) {
+  const k = pendingKeyFor(active);
+  if (!k) return;
+  (state.pendingMsgs[k] = state.pendingMsgs[k] || []).push(m);
+}
+function forgetPending(tempId) {
+  for (const k of Object.keys(state.pendingMsgs)) {
+    state.pendingMsgs[k] = state.pendingMsgs[k].filter((m) => m.tempId !== tempId);
+    if (!state.pendingMsgs[k].length) delete state.pendingMsgs[k];
+  }
+}
+// Add an optimistic message to the open conversation and remember it across
+// reconnect re-syncs (openChat/openGroup reload history from the server).
+function addOptimistic(m) {
+  if (!state.active) return;
+  state.active.messages.push(m);
+  rememberPending(state.active, m);
+  renderMessages();
+}
+function armAckWatchdog(tempId) {
+  if (tempId == null) return;
+  clearAckWatchdog(tempId);
+  state.pendingAcks.set(tempId, setTimeout(() => {
+    state.pendingAcks.delete(tempId);
+    markFailed(tempId, 'timeout');
+  }, ACK_TIMEOUT_MS));
+}
+function clearAckWatchdog(tempId) {
+  const t = state.pendingAcks.get(tempId);
+  if (t != null) { clearTimeout(t); state.pendingAcks.delete(tempId); }
+}
+// Plain-language reason for a failed send, shown as the bubble's tooltip.
+function failTextFor(reason) {
+  return {
+    invalid_ttl: 'Disappearing messages can be at most 7 days — this one was longer.',
+    too_large: 'That file is too large to send.',
+    bad_reply_to: 'The message you replied to is gone.',
+    timeout: 'Not sent — the connection was too slow. Check your connection and try again.',
+    invalid_message: "That message couldn't be sent.",
+  }[reason] || "That message couldn't be sent.";
+}
+// The watchdog fired (or the server rejected the send): dim the bubble and
+// say so, and stop retrying that payload.
+function markFailed(tempId, reason) {
+  state.outbox = state.outbox.filter((p) => p.tempId !== tempId);
+  const m = state.active && state.active.messages.find((x) => x.tempId === tempId);
+  if (m) {
+    m.failed = true;
+    m.failReason = reason;
+    renderMessages();
+  }
+}
+// Send now if the socket is open, else queue until it opens. Either way the
+// payload is watched for its ack — never fire-and-forget.
+function queueSend(payload) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    wsSend(payload);
+    armAckWatchdog(payload.tempId);
+  } else {
+    if (!state.outbox.some((p) => p.tempId === payload.tempId)) state.outbox.push(payload);
+    armAckWatchdog(payload.tempId);
+  }
+  return true;
+}
+function flushOutbox() {
+  if (!state.outbox.length) return;
+  const queued = state.outbox;
+  state.outbox = [];
+  for (const p of queued) {
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+      wsSend(p);
+      armAckWatchdog(p.tempId);
+    } else {
+      state.outbox.push(p); // socket dropped again mid-flush — keep waiting
+    }
+  }
+}
+function clearSendState() {
+  for (const t of state.pendingAcks.values()) clearTimeout(t);
+  state.pendingAcks.clear();
+  state.outbox = [];
+  state.pendingMsgs = {};
+}
+// ---- end send reliability ----
 
 // ---------------------------------------------------------------- chats list
 
@@ -790,7 +943,9 @@ async function openChat(partnerId, username) {
   refreshConvoHeader();
   try {
     const data = await api('/api/messages/' + partnerId);
-    state.active.messages = data.messages || [];
+    if (!state.active || state.active.kind !== 'dm' || state.active.partnerId !== partnerId) return;
+    // v8.3.1: keep un-acked optimistic messages visible across re-syncs.
+    state.active.messages = (data.messages || []).concat(pendingFor(state.active));
     renderMessages();
     // reading this chat marks partner's messages read server-side;
     // refresh the list so unread badges clear.
@@ -829,7 +984,9 @@ function renderMessages() {
     const b = document.createElement('div');
     b.className = 'bubble ' + (mine ? 'mine' : 'theirs') + (m.deleted ? ' deleted' : '')
       + (state.active.kind === 'group' && mine ? ' group-mine' : '')
-      + (m.tempId ? ' pending' : '');
+      + (m.tempId ? ' pending' : '')
+      + (m.failed ? ' failed' : ''); // v8.3.1: dimmed + greyed, unmistakably unsent
+    if (m.failed) b.title = failTextFor(m.failReason);
     b.dataset.id = m.id;
     const ticks = mine
       ? `<span class="ticks${m.status === 2 ? ' read' : ''}" data-ticks>${m.status === 0 ? '✓' : '✓✓'}</span>`
@@ -855,6 +1012,10 @@ function renderMessages() {
       b.innerHTML = `${senderTag}${replyQuoteHtml(m)}${esc(m.body)}<span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
     }
     wireBubbleReactions(b, m);
+    if (m.failed) {
+      const meta = b.querySelector('.meta');
+      if (meta) meta.insertAdjacentHTML('beforeend', '<span class="fail-note"> · not sent</span>');
+    }
     const qb = b.querySelector('.quote-block');
     if (qb) qb.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(qb.dataset.quote); });
     const locBtn = b.querySelector('[data-share-loc]');
@@ -992,7 +1153,9 @@ async function openGroup(groupId) {
   refreshGroupHeader();
   try {
     const data = await api('/api/groups/' + encodeURIComponent(groupId) + '/history?limit=50');
-    state.active.messages = data.messages || [];
+    if (!state.active || state.active.kind !== 'group' || String(state.active.groupId) !== String(groupId)) return;
+    // v8.3.1: keep un-acked optimistic messages visible across re-syncs.
+    state.active.messages = (data.messages || []).concat(pendingFor(state.active));
     // refresh group meta (roles may have changed)
     await loadGroups();
     const g2 = findGroup(groupId);
@@ -1650,18 +1813,12 @@ function sendVoiceNote(b64, mime, secs) {
     id: null, tempId, senderId: state.me.id, body: '', kind: 'audio',
     data: b64, mime, durationSec: secs, status: 0, createdAt: Date.now(),
   };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   // v7.1: group voice notes ride the group-message frame.
   const payload = (state.active.kind === 'group')
     ? { type: 'group-message', groupId: state.active.groupId, kind: 'audio', data: b64, mime, durationSec: secs, tempId }
     : { type: 'send', to: state.active.partnerId, kind: 'audio', data: b64, mime, durationSec: secs, tempId };
-  const ok = wsSend(payload);
-  if (!ok) {
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 }
 
 function wireMicButton() {
@@ -1724,8 +1881,7 @@ $('form-send').addEventListener('submit', (e) => {
     createdAt: Date.now(),
   };
   if (replyTo) optimistic.replyTo = { messageId: replyTo.id, sender: replyTo.sender, snippet: replyTo.snippet, deleted: false };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   $('input-message').value = '';
   cancelReply();
   clearTimeout(typingStopTimer);
@@ -1739,13 +1895,7 @@ $('form-send').addEventListener('submit', (e) => {
     payload = { type: 'send', to: state.active.partnerId, text, tempId };
   }
   if (replyTo) payload.replyTo = replyTo.id;
-  const ok = wsSend(payload);
-  if (!ok) {
-    // dropped; remove optimistic message and complain gently
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 });
 
 // ---------------------------------------------------------------- ws events
@@ -1768,14 +1918,27 @@ function handleWs(msg) {
 
     case 'sent': {
       // server acknowledged our optimistic message
+      clearAckWatchdog(msg.tempId); // v8.3.1
+      forgetPending(msg.tempId); // v8.3.1
       const m = state.active?.messages.find((x) => x.tempId === msg.tempId);
       if (m) {
         Object.assign(m, msg.message);
+        m.failed = false; // v8.3.1: a late ack clears a watchdog failure
         delete m.tempId;
         renderMessages();
         loadChats();
         loadGroups(); // v7.1
       }
+      break;
+    }
+
+    case 'error': {
+      // v8.3.1: server rejected the send (e.g. TTL over the 7-day cap) —
+      // mark the bubble failed instead of leaving it "pending" forever.
+      clearAckWatchdog(msg.tempId);
+      const m = state.active?.messages.find((x) => x.tempId === msg.tempId);
+      if (m) markFailed(msg.tempId, msg.error || 'invalid_message');
+      else if (msg.error === 'too_large') alert('That file is too large to send.');
       break;
     }
 
@@ -2230,16 +2393,11 @@ async function sendSticker(st) {
     id: null, tempId, senderId: state.me.id, body: 'sticker:' + st.id, kind: 'image',
     data: b64, mime: 'image/png', status: 0, createdAt: Date.now(),
   };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   const payload = (state.active.kind === 'group')
     ? { type: 'group-message', groupId: state.active.groupId, kind: 'image', data: b64, mime: 'image/png', text: 'sticker:' + st.id, tempId }
     : { type: 'send', to: state.active.partnerId, kind: 'image', data: b64, mime: 'image/png', text: 'sticker:' + st.id, tempId };
-  if (!wsSend(payload)) {
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 }
 
 // ---------------------------------------------------------------- v8.3: photo send (attach menu)
@@ -2275,16 +2433,11 @@ async function sendPhoto(file) {
     id: null, tempId, senderId: state.me.id, body: '', kind: 'image',
     data: img.b64, mime: img.mime, status: 0, createdAt: Date.now(),
   };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   const payload = (state.active.kind === 'group')
     ? { type: 'group-message', groupId: state.active.groupId, kind: 'image', data: img.b64, mime: img.mime, tempId }
     : { type: 'send', to: state.active.partnerId, kind: 'image', data: img.b64, mime: img.mime, tempId };
-  if (!wsSend(payload)) {
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 }
 
 $('file-photo').addEventListener('change', (e) => {
@@ -2302,16 +2455,11 @@ function sendLocationMessage(lat, lng) {
     id: null, tempId, senderId: state.me.id, body: '', kind: 'location',
     data: JSON.stringify({ lat, lng }), status: 0, createdAt: Date.now(),
   };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   const payload = (state.active.kind === 'group')
     ? { type: 'group-message', groupId: state.active.groupId, kind: 'location', data: { lat, lng }, tempId }
     : { type: 'send', to: state.active.partnerId, kind: 'location', data: { lat, lng }, tempId };
-  if (!wsSend(payload)) {
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 }
 
 function shareMyLocation() {
@@ -2330,16 +2478,11 @@ function sendLocationRequest() {
   const optimistic = {
     id: null, tempId, senderId: state.me.id, body: text, status: 0, createdAt: Date.now(),
   };
-  state.active.messages.push(optimistic);
-  renderMessages();
+  addOptimistic(optimistic);
   const payload = (state.active.kind === 'group')
     ? { type: 'group-message', groupId: state.active.groupId, text, tempId }
     : { type: 'send', to: state.active.partnerId, text, tempId };
-  if (!wsSend(payload)) {
-    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
-    renderMessages();
-    alert('Not connected — trying to reconnect…');
-  }
+  queueSend(payload); // v8.3.1: retry until the socket opens / watchdog fires
 }
 
 // ---------------------------------------------------------------- v8.3: attach menu + sticker picker
@@ -2828,6 +2971,8 @@ function renderProfile() {
 
 $('btn-logout').onclick = async () => {
   try { await api('/api/logout', { method: 'POST' }); } catch {}
+  clearSendState(); // v8.3.1: drop queued sends + ack timers
+  state.sessionExpired = false;
   state.me = null;
   state.meExtra = null;
   state.active = null;
@@ -2842,6 +2987,16 @@ $('btn-logout').onclick = async () => {
   $('input-code').value = '';
   showAuthStep('login');
   show('view-auth');
+};
+
+// v8.3.1: show-password eye on the login form.
+$('toggle-password').onclick = () => {
+  const input = $('input-password');
+  const eye = $('toggle-password');
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  eye.textContent = show ? '🙈' : '👁';
+  eye.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
 };
 
 // ---------------------------------------------------------------- start
