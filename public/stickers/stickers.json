@@ -1,0 +1,14 @@
+{"stickers":[
+ {"id":"s1","file":"heart.png","sound":"heart.mp3","label":"Love"},
+ {"id":"s2","file":"star.png","sound":"star.mp3","label":"Star"},
+ {"id":"s3","file":"bolt.png","sound":"bolt.mp3","label":"Bolt"},
+ {"id":"s4","file":"sun.png","sound":"sun.mp3","label":"Sunny"},
+ {"id":"s5","file":"moon.png","sound":"moon.mp3","label":"Moon"},
+ {"id":"s6","file":"flower.png","sound":"flower.mp3","label":"Flower"},
+ {"id":"s7","file":"check.png","sound":"check.mp3","label":"Done"},
+ {"id":"s8","file":"music.png","sound":"music.mp3","label":"Music"},
+ {"id":"s9","file":"lol.png","sound":"lol.mp3","label":"LOL"},
+ {"id":"s10","file":"hi.png","sound":"hi.mp3","label":"Hi!"},
+ {"id":"s11","file":"yes.png","sound":"yes.mp3","label":"Yes"},
+ {"id":"s12","file":"hundred.png","sound":"hundred.mp3","label":"100"}
+]}

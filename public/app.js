@@ -2,21 +2,38 @@
 
 'use strict';
 
+// v8.3: warm-up fetch — wakes the free-tier server the moment the page loads,
+// so the first real call (session check) doesn't eat the cold-start lag.
+fetch('/api/health', { cache: 'no-store' }).catch(() => {});
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
   me: null,
+  meExtra: null,      // v8.3: /api/me extras (name, bio, email, privacy)
   chats: [],            // DM conversation list
   groups: [],           // group list (v7.1)
   active: null,         // { kind:'dm'|'group', partnerId, username, groupId, groupName, messages: [], myRole }
   online: new Set(),    // online user ids
   ws: null,
   wsTimer: null,
+  wsDelay: 1000,        // v8.3: reconnect backoff, ms (1s -> 15s cap)
   typing: new Map(),    // userId -> timeout id for "typing" indicator
   groupTyping: new Map(), // groupId -> Map(username -> timeout id) (v7.1)
   tempSeq: 0,
-  authMode: 'login',
+  authEmail: '',       // email a code was sent to
+  authLogin: '',       // email/username typed on the login step
+  authPass: '',        // password typed on the login step (kept for the code retry)
+  authMode: 'login',   // 'login' | 'signup' — which flow the code step finishes
   replyTo: null,        // v6.7: { id, sender, snippet } — message being replied to
+  stickers: [],         // v8.3: bundled sticker pack manifest
+  mentionOnly: false,   // v8.3: group filter — only messages mentioning me
+  listQuery: '',        // v8.3: chat-list search text
+  convoQuery: '',       // v8.3: in-conversation search text
+  convoHits: [],        // v8.3: message ids matching convo search
+  convoHitIdx: 0,
+  lastAddedName: null,  // v8.3: name just added to a group (history notice)
+  schedTimer: null,     // v8.3: scheduled-message ticker
 };
 
 // v7.1: message scope for the active conversation ('group' inside a group chat).
@@ -37,7 +54,11 @@ async function api(path, opts = {}) {
   });
   let data = {};
   try { data = await res.json(); } catch { /* empty body */ }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.data = data; // v8.3: lets auth handlers read fields like `email` on errors
+    throw err;
+  }
   return data;
 }
 
@@ -60,40 +81,355 @@ function avatarColor(name) {
   return `hsl(${h}, 45%, 42%)`;
 }
 
-// ---------------------------------------------------------------- auth
+// ---------------------------------------------------------------- auth (v8.3)
+// Email + password, trusted device — exactly as the server offers it:
+//   1. login -> POST /api/login {login, password, deviceId}
+//      - known device: session cookie, then boot (no code)
+//      - new device: {code_required, email} -> code step, then login + code
+//      - passwordless account: 403 password_setup_required -> set-password step
+//      - legacy no-email account: session + {needsEmail} -> add-email step
+//   2. code  -> POST /api/login {login, password, deviceId, code} (login flow)
+//      or POST /api/verify-email {email, code, deviceId} (signup flow)
+// No social buttons, ever.
 
-function setAuthMode(mode) {
-  state.authMode = mode;
-  $('tab-login').classList.toggle('active', mode === 'login');
-  $('tab-register').classList.toggle('active', mode === 'register');
-  $('btn-auth').textContent = mode === 'login' ? 'Log in' : 'Sign up';
-  $('input-password').setAttribute('autocomplete', mode === 'login' ? 'current-password' : 'new-password');
-  $('auth-error').hidden = true;
+// v8.3: stable per-browser device id for trusted-device login. Kept in
+// localStorage, survives logout — a trusted device stays trusted.
+function deviceId() {
+  let id = null;
+  try { id = localStorage.getItem('chatly_device_id'); } catch { /* private mode */ }
+  if (!id) {
+    id = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, '')
+      : 'web-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    try { localStorage.setItem('chatly_device_id', id); } catch { /* private mode */ }
+  }
+  return id;
 }
 
-$('tab-login').onclick = () => setAuthMode('login');
-$('tab-register').onclick = () => setAuthMode('register');
+function deviceName() {
+  try { return 'Web (' + (navigator.platform || 'browser') + ')'; }
+  catch { return 'Web'; }
+}
 
-$('form-auth').addEventListener('submit', async (e) => {
+function authError(msg) {
+  const el = $('auth-error');
+  el.textContent = msg;
+  el.hidden = !msg;
+}
+
+function showAuthStep(step) {
+  for (const s of ['login', 'code', 'setpw', 'addemail', 'signup', 'reset']) {
+    $('auth-step-' + s).hidden = step !== s;
+  }
+  authError('');
+}
+
+function friendlyAuthError(err, fallback) {
+  const code = (err && err.message) || '';
+  return {
+    bad_credentials: 'Wrong email/username or password.',
+    not_verified: 'Please verify your email address first.',
+    email_not_configured: 'Email is not set up on this server yet. Try again later.',
+    email_send_failed: 'Could not send the email. Try again.',
+    bad_code: 'Wrong verification code.',
+    expired: 'That code expired. Request a new one.',
+    too_soon: 'A code was just sent — wait a minute before asking again.',
+    weak_password: 'Password must be at least 6 characters.',
+    already_set: 'This account already has a password. Log in with it.',
+    username_taken: 'That username is taken.',
+    email_taken: 'That email is already registered.',
+    invalid_email: 'That email address looks invalid.',
+    invalid_username: 'Username must be 3–20 letters, numbers or _.',
+  }[code] || fallback || code || 'Something went wrong. Try again.';
+}
+
+// Shared success handling for the login + code flows.
+function handleLoginSuccess(data) {
+  state.me = data.user;
+  if (data.needsEmail) {
+    showAuthStep('addemail');
+    $('input-addemail').focus();
+  } else {
+    boot();
+  }
+}
+
+// ---- step: login (email/username + password) ----
+$('form-auth-login').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const username = $('input-username').value.trim();
+  const login = $('input-login').value.trim();
   const password = $('input-password').value;
-  $('auth-error').hidden = true;
-  $('btn-auth').disabled = true;
+  if (!login || !password) return;
+  const btn = $('btn-login');
+  btn.disabled = true;
+  btn.textContent = 'Logging in…';
   try {
-    const data = await api(state.authMode === 'login' ? '/api/login' : '/api/register', {
+    const data = await api('/api/login', {
       method: 'POST',
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ login, password, deviceId: deviceId(), deviceName: deviceName() }),
+    });
+    state.authLogin = login;
+    state.authPass = password;
+    if (data.code_required) {
+      state.authMode = 'login';
+      state.authEmail = data.email || login;
+      $('auth-email-shown').textContent = state.authEmail;
+      $('input-code').value = '';
+      showAuthStep('code');
+      $('input-code').focus();
+    } else {
+      handleLoginSuccess(data);
+    }
+  } catch (err) {
+    if (err && err.data && err.data.error === 'password_setup_required') {
+      state.authEmail = (err.data.email || login);
+      $('setpw-email-shown').textContent = state.authEmail;
+      showAuthStep('setpw');
+    } else {
+      authError(friendlyAuthError(err, 'Login failed. Check your details and try again.'));
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Log in';
+  }
+});
+
+// ---- step: code (new device, or signup verification) ----
+$('form-auth-code').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const code = $('input-code').value.trim();
+  if (!/^\d{6}$/.test(code)) { authError('Enter the 6-digit code from your email.'); return; }
+  const btn = $('btn-verify');
+  btn.disabled = true;
+  btn.textContent = 'Verifying…';
+  try {
+    let data;
+    if (state.authMode === 'signup') {
+      data = await api('/api/verify-email', {
+        method: 'POST',
+        body: JSON.stringify({ email: state.authEmail, code, deviceId: deviceId(), deviceName: deviceName() }),
+      });
+    } else {
+      data = await api('/api/login', {
+        method: 'POST',
+        body: JSON.stringify({ login: state.authLogin, password: state.authPass, deviceId: deviceId(), deviceName: deviceName(), code }),
+      });
+    }
+    if (data.code_required) { authError('Wrong code. Try again.'); return; }
+    handleLoginSuccess(data);
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Wrong code. Try again.'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Verify & sign in';
+  }
+});
+
+$('input-code').addEventListener('input', (e) => {
+  // auto-submit once all 6 digits are typed — one less tap
+  e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6);
+  if (e.target.value.length === 6) $('form-auth-code').requestSubmit();
+});
+
+$('btn-resend').onclick = async () => {
+  const btn = $('btn-resend');
+  btn.disabled = true;
+  try {
+    await api('/api/auth/email/start', { method: 'POST', body: JSON.stringify({ email: state.authEmail }) });
+    authError('');
+    $('input-code').value = '';
+    $('input-code').focus();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not resend yet — wait a minute.'));
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('btn-change-email').onclick = () => {
+  showAuthStep('login');
+  $('input-login').value = state.authLogin || state.authEmail;
+  $('input-login').focus();
+};
+
+// ---- step: set password (passwordless account) ----
+$('btn-show-setpw').onclick = () => {
+  const login = $('input-login').value.trim();
+  if (!login || !login.includes('@')) {
+    authError('Type your email address in the field above first, then tap this link.');
+    return;
+  }
+  state.authEmail = login.toLowerCase();
+  $('setpw-email-shown').textContent = state.authEmail;
+  showAuthStep('setpw');
+};
+
+$('btn-setpw-send').onclick = async () => {
+  const btn = $('btn-setpw-send');
+  btn.disabled = true;
+  try {
+    await api('/api/auth/email/start', { method: 'POST', body: JSON.stringify({ email: state.authEmail }) });
+    authError('');
+    $('input-setpw-code').focus();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not send the code. Try again.'));
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('form-auth-setpw').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const code = $('input-setpw-code').value.trim();
+  const password = $('input-setpw-password').value;
+  if (!/^\d{6}$/.test(code)) { authError('Enter the 6-digit code from your email.'); return; }
+  if (!password || password.length < 6) { authError('Password must be at least 6 characters.'); return; }
+  const btn = $('btn-setpw-done');
+  btn.disabled = true;
+  btn.textContent = 'Setting password…';
+  try {
+    const data = await api('/api/auth/set-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: state.authEmail, code, password, deviceId: deviceId(), deviceName: deviceName() }),
     });
     state.me = data.user;
     boot();
   } catch (err) {
-    $('auth-error').textContent = err.message;
-    $('auth-error').hidden = false;
+    authError(friendlyAuthError(err, 'Could not set the password. Check the code and try again.'));
   } finally {
-    $('btn-auth').disabled = false;
+    btn.disabled = false;
+    btn.textContent = 'Set password & log in';
   }
 });
+
+// ---- step: add email (legacy no-email account migration) ----
+$('btn-addemail-send').onclick = async () => {
+  const email = $('input-addemail').value.trim().toLowerCase();
+  if (!email || !email.includes('@')) { authError('Enter a valid email address.'); return; }
+  const btn = $('btn-addemail-send');
+  btn.disabled = true;
+  try {
+    await api('/api/set-email', { method: 'POST', body: JSON.stringify({ email }) });
+    authError('');
+    $('input-addemail-code').focus();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not send the code. Check the email and try again.'));
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('form-auth-addemail').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const email = $('input-addemail').value.trim().toLowerCase();
+  const code = $('input-addemail-code').value.trim();
+  if (!/^\d{6}$/.test(code)) { authError('Enter the 6-digit code from your email.'); return; }
+  const btn = $('btn-addemail-done');
+  btn.disabled = true;
+  btn.textContent = 'Verifying…';
+  try {
+    await api('/api/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ email, code, deviceId: deviceId(), deviceName: deviceName() }),
+    });
+    boot();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Wrong code. Try again.'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Verify & continue';
+  }
+});
+
+$('btn-addemail-later').onclick = () => boot();
+
+// ---- step: create account ----
+$('btn-show-signup').onclick = () => showAuthStep('signup');
+
+$('form-auth-signup').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = $('input-signup-username').value.trim();
+  const email = $('input-signup-email').value.trim().toLowerCase();
+  const password = $('input-signup-password').value;
+  if (!username || !email || !password) return;
+  const btn = $('btn-signup');
+  btn.disabled = true;
+  btn.textContent = 'Creating…';
+  try {
+    const data = await api('/api/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, email, deviceId: deviceId(), deviceName: deviceName() }),
+    });
+    if (data.user) {
+      // With an email a verification code is sent; the code step finishes it.
+      state.authMode = 'signup';
+      state.authEmail = email;
+      $('auth-email-shown').textContent = email;
+      $('input-code').value = '';
+      showAuthStep('code');
+      $('input-code').focus();
+    } else {
+      handleLoginSuccess(data);
+    }
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not create the account. Try again.'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Create account';
+  }
+});
+
+// ---- step: reset password ----
+$('btn-show-reset').onclick = () => {
+  const login = $('input-login').value.trim();
+  if (login && login.includes('@')) $('input-reset-email').value = login.toLowerCase();
+  showAuthStep('reset');
+};
+
+$('btn-reset-send').onclick = async () => {
+  const email = $('input-reset-email').value.trim().toLowerCase();
+  if (!email || !email.includes('@')) { authError('Enter a valid email address.'); return; }
+  const btn = $('btn-reset-send');
+  btn.disabled = true;
+  try {
+    await api('/api/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+    authError('');
+    $('input-reset-code').focus();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not send the code. Try again.'));
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('form-auth-reset').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const email = $('input-reset-email').value.trim().toLowerCase();
+  const code = $('input-reset-code').value.trim();
+  const newPassword = $('input-reset-password').value;
+  if (!/^\d{6}$/.test(code)) { authError('Enter the 6-digit code from your email.'); return; }
+  if (!newPassword || newPassword.length < 6) { authError('Password must be at least 6 characters.'); return; }
+  const btn = $('btn-reset-done');
+  btn.disabled = true;
+  btn.textContent = 'Resetting…';
+  try {
+    await api('/api/reset-password', { method: 'POST', body: JSON.stringify({ email, code, newPassword }) });
+    $('input-login').value = email;
+    showAuthStep('login');
+    authError('');
+    $('input-password').focus();
+  } catch (err) {
+    authError(friendlyAuthError(err, 'Could not reset the password. Check the code and try again.'));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Reset password';
+  }
+});
+
+// Back-to-login links on the secondary steps.
+for (const btn of document.querySelectorAll('.btn-back-login')) {
+  btn.onclick = () => showAuthStep('login');
+}
 
 // ---------------------------------------------------------------- boot
 
@@ -101,15 +437,41 @@ async function boot() {
   try {
     const data = await api('/api/me');
     state.me = data.user;
+    state.meExtra = data;
   } catch {
     show('view-auth');
+    showAuthStep('login');
     return;
   }
   show('view-chats');
+  renderCachedChats(); // v8.3: cached list paints instantly, then refresh below
   connectWs();
-  await loadChats();
-  await loadGroups(); // v7.1
+  await Promise.all([loadChats(), loadGroups()]); // v8.3: parallel, not sequential
   renderProfile();
+  loadStickers();
+  startSchedTicker();
+}
+
+// v8.3: cached chat list (names + previews only, no message bodies) so the
+// list renders instantly on load while the fresh fetch runs.
+function chatCacheKey() { return 'chatly.cache.chats'; }
+function saveCachedChats() {
+  try {
+    localStorage.setItem(chatCacheKey(), JSON.stringify({
+      savedAt: Date.now(), chats: state.chats, groups: state.groups,
+    }));
+  } catch {}
+}
+function renderCachedChats() {
+  try {
+    const raw = localStorage.getItem(chatCacheKey());
+    if (!raw) return;
+    const c = JSON.parse(raw);
+    if (!c || Date.now() - c.savedAt > 24 * 60 * 60 * 1000) return;
+    state.chats = c.chats || [];
+    state.groups = c.groups || [];
+    renderChats();
+  } catch {}
 }
 
 function wsUrl() {
@@ -124,6 +486,7 @@ function connectWs() {
 
   ws.onopen = () => {
     clearTimeout(state.wsTimer);
+    state.wsDelay = 1000; // v8.3: backoff resets on a good connect
     $('conn-banner').hidden = true;
     $('conn-banner-convo').hidden = true;
     // re-sync state after (re)connect
@@ -137,7 +500,10 @@ function connectWs() {
   ws.onclose = () => {
     $('conn-banner').hidden = false;
     $('conn-banner-convo').hidden = false;
-    state.wsTimer = setTimeout(connectWs, 3000);
+    // v8.3: exponential backoff with jitter: 1s, 2s, 4s, 8s … capped at 15s
+    const delay = state.wsDelay;
+    state.wsDelay = Math.min(15000, state.wsDelay * 2);
+    state.wsTimer = setTimeout(connectWs, delay + Math.random() * 500);
   };
   ws.onerror = () => { try { ws.close(); } catch {} };
 
@@ -162,6 +528,7 @@ async function loadChats() {
   const data = await api('/api/chats');
   state.chats = data.chats;
   renderChats();
+  saveCachedChats();
 }
 
 // v7.1: groups
@@ -173,22 +540,44 @@ async function loadGroups() {
     state.groups = [];
   }
   renderChats();
+  saveCachedChats();
+}
+
+function previewTextOf(last) {
+  if (!last) return '';
+  const text = String(last.body || last.snippet || '');
+  if (last.kind === 'audio' || last.kind === 'voice') return voicePreview(last) || '🎤 Voice note';
+  if (last.kind === 'image') {
+    if (text.startsWith('sticker:')) return '😀 Sticker';
+    return '🖼️ Photo' + (text ? ': ' + text.slice(0, 40) : '');
+  }
+  if (last.kind === 'location') return '📍 Location';
+  return esc(text.slice(0, 60));
 }
 
 function groupPreviewText(last) {
   if (!last) return '';
   const who = last.sender ? esc(last.sender) + ': ' : '';
-  return who + esc(last.snippet.slice(0, 60));
+  return who + previewTextOf(last);
 }
 
 function renderChats() {
   const list = $('chat-list');
   list.innerHTML = '';
-  const dmCount = state.chats.length;
-  const gCount = state.groups.length;
+  // v8.3: list search — DMs by username, groups by name or member.
+  const q = (state.listQuery || '').trim().toLowerCase();
+  const matchQ = (s) => !q || String(s || '').toLowerCase().includes(q);
+  const chats = state.chats.filter((c) => matchQ(c.partner && c.partner.username));
+  const groups = state.groups.filter((g) =>
+    matchQ(g.name) || (g.members || []).some((m) => matchQ(m)));
+  const dmCount = chats.length;
+  const gCount = groups.length;
   $('chats-empty').hidden = (dmCount + gCount) > 0;
+  $('chats-empty').innerHTML = q
+    ? 'No chats match “' + esc(state.listQuery.trim()) + '”.'
+    : 'No chats yet.<br />Tap ＋ to find someone and say hi.';
 
-  for (const c of state.chats) {
+  for (const c of chats) {
     const li = document.createElement('li');
     const p = c.partner;
     const last = c.lastMessage;
@@ -206,7 +595,7 @@ function renderChats() {
         <div class="chat-name"><span>${esc(p.username)}</span>
           <span class="time">${last ? fmtTime(last.createdAt) : ''}</span></div>
         <div class="chat-preview">
-          <span>${ticks} ${last ? (voicePreview(last) || esc(last.body.slice(0, 60))) : ''}</span>
+          <span>${ticks} ${last ? previewTextOf(last) : ''}</span>
           ${unread ? `<span class="unread">${unread}</span>` : ''}
         </div>
       </div>`;
@@ -215,18 +604,18 @@ function renderChats() {
   }
 
   // ---- groups (v7.1) ----
-  for (const g of state.groups) {
+  for (const g of groups) {
     const li = document.createElement('li');
     const last = g.lastMessage;
     const unread = g.unreadCount;
     li.innerHTML = `
-      <div class="avatar group-avatar" style="background:${avatarColor(g.name)}">👥</div>
+      <div class="avatar group-avatar">👥</div>
       <div class="chat-meta">
         <div class="chat-name"><span>${esc(g.name)}</span>
           <span class="time">${last ? fmtTime(last.createdAt) : ''}</span></div>
         <div class="chat-preview">
           <span>${groupPreviewText(last)}</span>
-          ${unread ? `<span class="unread">${unread}</span>` : ''}
+          ${unread ? `<span class="unread group-unread">${unread}</span>` : ''}
         </div>
       </div>`;
     li.onclick = () => openGroup(g.groupId);
@@ -386,6 +775,14 @@ function refreshConvoHeader() {
 async function openChat(partnerId, username) {
   stopVoiceNote();
   state.active = { kind: 'dm', partnerId, username, messages: [] };
+  state.mentionOnly = false;
+  state.convoQuery = '';
+  $('convo-header').className = 'topbar convo-header dm-head';
+  $('btn-mentions').hidden = true;
+  $('btn-mentions').classList.remove('on');
+  $('btn-send').classList.remove('group-send');
+  $('convosearch-bar').hidden = true;
+  $('input-convosearch').value = '';
   $('convo-name').textContent = username;
   $('messages').innerHTML = '';
   $('btn-export').style.display = '';
@@ -393,7 +790,7 @@ async function openChat(partnerId, username) {
   refreshConvoHeader();
   try {
     const data = await api('/api/messages/' + partnerId);
-    state.active.messages = data.messages;
+    state.active.messages = data.messages || [];
     renderMessages();
     // reading this chat marks partner's messages read server-side;
     // refresh the list so unread badges clear.
@@ -413,7 +810,13 @@ function renderMessages() {
   const box = $('messages');
   box.innerHTML = '';
   let lastDay = '';
+  const meName = state.me ? state.me.username : '';
   for (const m of state.active.messages) {
+    // v8.3: mention filter — in a group, show only messages that mention me.
+    if (state.mentionOnly && state.active.kind === 'group') {
+      const body = String(m.body || '');
+      if (!body.toLowerCase().includes('@' + meName.toLowerCase())) continue;
+    }
     const day = new Date(m.createdAt).toDateString();
     if (day !== lastDay) {
       lastDay = day;
@@ -424,7 +827,9 @@ function renderMessages() {
     }
     const mine = m.senderId === state.me.id;
     const b = document.createElement('div');
-    b.className = 'bubble ' + (mine ? 'mine' : 'theirs') + (m.deleted ? ' deleted' : '');
+    b.className = 'bubble ' + (mine ? 'mine' : 'theirs') + (m.deleted ? ' deleted' : '')
+      + (state.active.kind === 'group' && mine ? ' group-mine' : '')
+      + (m.tempId ? ' pending' : '');
     b.dataset.id = m.id;
     const ticks = mine
       ? `<span class="ticks${m.status === 2 ? ' read' : ''}" data-ticks>${m.status === 0 ? '✓' : '✓✓'}</span>`
@@ -439,15 +844,79 @@ function renderMessages() {
     } else if (m.kind === 'audio' && m.data) {
       const uid = m.id != null ? m.id : m.tempId;
       b.innerHTML = `${senderTag}${m.body ? esc(m.body) : ''}<div class="voice-row"><button type="button" class="voice-play" data-vplay="${uid}" aria-label="Play voice note">▶</button><div class="voice-track" data-vtrack="${uid}"><div class="voice-fill" data-vfill="${uid}"></div></div><span class="voice-dur">${fmtDur(m.durationSec)}</span></div><span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
+    } else if (m.kind === 'image' && m.data) {
+      // v8.3: photos render in chat; sticker sends (body "sticker:sN") render big.
+      b.innerHTML = `${senderTag}${replyQuoteHtml(m)}${imageBodyHtml(m)}<span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
+    } else if (m.kind === 'location' && m.data) {
+      b.innerHTML = `${senderTag}${replyQuoteHtml(m)}${locationBodyHtml(m)}<span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
+    } else if (isLocRequest(m)) {
+      b.innerHTML = `${senderTag}${locationRequestHtml(m, mine)}<span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
     } else {
       b.innerHTML = `${senderTag}${replyQuoteHtml(m)}${esc(m.body)}<span class="meta">${editedTag}${fmtTime(m.createdAt)}${ticks}</span>${reactionPillsHtml(m)}`;
     }
     wireBubbleReactions(b, m);
     const qb = b.querySelector('.quote-block');
     if (qb) qb.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToMessage(qb.dataset.quote); });
+    const locBtn = b.querySelector('[data-share-loc]');
+    if (locBtn) locBtn.addEventListener('click', (ev) => { ev.stopPropagation(); shareMyLocation(); });
+    const stk = b.querySelector('.sticker-msg');
+    if (stk) stk.addEventListener('click', (ev) => { ev.stopPropagation(); playStickerSound(stickerIdOf(m)); });
     box.appendChild(b);
   }
   box.scrollTop = box.scrollHeight;
+  applyConvoSearchMarks();
+}
+
+// v8.3: image / sticker bubble content.
+function stickerIdOf(m) {
+  const body = String(m.body || '');
+  return body.startsWith('sticker:') ? body.slice(8) : null;
+}
+function stickerById(id) {
+  return (state.stickers || []).find((s) => s.id === id) || null;
+}
+function imageBodyHtml(m) {
+  const sid = stickerIdOf(m);
+  if (sid) {
+    const st = stickerById(sid);
+    const src = st ? ('/stickers/' + st.file) : ('data:' + (m.mime || 'image/png') + ';base64,' + m.data);
+    return `<img class="sticker-msg" src="${src}" alt="${esc(st ? st.label : 'Sticker')}" data-sticker="${esc(sid)}" />`;
+  }
+  const src = 'data:' + (m.mime || 'image/jpeg') + ';base64,' + m.data;
+  const cap = m.body ? `<span class="bubble-caption">${esc(m.body)}</span>` : '';
+  return `<img class="bubble-img" src="${src}" alt="Photo" />${cap}`;
+}
+
+// v8.3: location bubble content. Server stores data as JSON {lat, lng}.
+function locationCoords(m) {
+  try {
+    const o = typeof m.data === 'string' ? JSON.parse(m.data) : m.data;
+    if (o && Number.isFinite(Number(o.lat)) && Number.isFinite(Number(o.lng))) {
+      return { lat: Number(o.lat), lng: Number(o.lng) };
+    }
+  } catch {}
+  return null;
+}
+function locationBodyHtml(m) {
+  const c = locationCoords(m);
+  if (!c) return esc(m.body || '📍 Location');
+  const maps = 'https://www.google.com/maps?q=' + c.lat + ',' + c.lng;
+  return `<div class="loc-card"><div class="loc-title">📍 Location</div>` +
+    `<div class="loc-coords">${c.lat.toFixed(5)}, ${c.lng.toFixed(5)}</div>` +
+    `<a href="${maps}" target="_blank" rel="noopener">Open in Maps ↗</a></div>`;
+}
+
+// v8.3: a location request is a text message starting with this marker.
+const LOC_REQ_PREFIX = '📍 Location request';
+function isLocRequest(m) {
+  return m && m.kind !== 'location' && typeof m.body === 'string' && m.body.startsWith(LOC_REQ_PREFIX);
+}
+function locationRequestHtml(m, mine) {
+  if (mine) {
+    return `<div class="loc-req">📍 You asked for their location.<br /><span class="muted">Waiting for them to share…</span></div>`;
+  }
+  return `<div class="loc-req">📍 ${esc(m.senderUsername || m.sender || 'Someone')} asked you to share your location.</div>` +
+    `<button type="button" class="loc-share-btn${state.active && state.active.kind === 'group' ? ' group-loc' : ''}" data-share-loc>Share my location</button>`;
 }
 
 function appendIncoming(m) {
@@ -508,6 +977,14 @@ async function openGroup(groupId) {
   stopVoiceNote();
   let g = findGroup(groupId);
   state.active = { kind: 'group', groupId: String(groupId), groupName: g ? g.name : 'Group', messages: [], group: g || null, myRole: g ? g.myRole : null };
+  state.mentionOnly = false;
+  state.convoQuery = '';
+  $('convo-header').className = 'topbar convo-header group-head';
+  $('btn-mentions').hidden = false;
+  $('btn-mentions').classList.remove('on');
+  $('btn-send').classList.add('group-send');
+  $('convosearch-bar').hidden = true;
+  $('input-convosearch').value = '';
   $('convo-name').textContent = '👥 ' + state.active.groupName;
   $('messages').innerHTML = '';
   $('btn-export').style.display = 'none'; // export is DM-only for now
@@ -598,11 +1075,20 @@ function openGroupPanel() {
   const p = document.createElement('div');
   p.id = 'group-panel';
   p.className = 'modal-overlay';
+  // v8.3: new members already see recent history (the server history endpoint
+  // is NOT filtered by join time) — say so after an add, no fake toggle.
+  const historyNote = state.lastAddedName
+    ? `<div class="gdesc-note">✅ ${esc(state.lastAddedName)} was added — they can already see this group's recent history.</div>`
+    : '';
+  state.lastAddedName = null;
+  const isCreator = g.creatorId === state.me.id || g.creator === state.me.username;
   p.innerHTML = `
     <div class="modal">
       <div class="modal-head"><h3>${esc(g.name)}</h3>
         <button class="icon-btn" id="gp-close" aria-label="Close">✕</button></div>
-      <p class="muted">${esc(g.description || '')}</p>
+      ${g.description ? `<div class="gdesc">${renderRichDesc(g.description)}</div>` : '<p class="muted">No description yet.</p>'}
+      ${isCreator ? `<button id="gp-edit-desc" class="btn-small" style="margin-top:10px">✏️ Edit description</button>` : ''}
+      ${historyNote}
       <h4>Members (${(g.members || []).length})</h4>
       <ul class="gmember-list">${members}</ul>
       ${isAdmin ? `<div class="row"><input id="gp-add-input" placeholder="Add member by username…" />
@@ -612,6 +1098,8 @@ function openGroupPanel() {
   document.body.appendChild(p);
   $('gp-close').onclick = closeGroupPanel;
   p.addEventListener('click', (e) => { if (e.target === p) closeGroupPanel(); });
+  const editDescBtn = $('gp-edit-desc');
+  if (editDescBtn) editDescBtn.onclick = () => openGroupDescEditor(g);
   p.querySelectorAll('[data-remove]').forEach((btn) => {
     btn.onclick = async () => {
       const u = btn.dataset.remove;
@@ -636,9 +1124,10 @@ function openGroupPanel() {
           method: 'POST', body: JSON.stringify({ username: u }),
         });
         if (!data.ok || !(data.added || []).length) {
-          alert(data.full ? 'Group is full (50 members)' : "Couldn't add " + u);
+          alert(data.full ? 'Group is full (1,500 members)' : "Couldn't add " + u);
           return;
         }
+        state.lastAddedName = u;
         closeGroupPanel();
         await loadGroups();
         openGroupPanel();
@@ -736,9 +1225,15 @@ function reactionPillsHtml(m) {
   const r = m.reactions || {};
   const keys = Object.keys(r).filter((e) => Array.isArray(r[e]) && r[e].length);
   if (!keys.length) return '';
-  return '<div class="react-pills">' + keys.map((e) =>
-    `<span class="rpill" data-emoji="${esc(e)}">${esc(e)}<b>${r[e].length}</b></span>`
-  ).join('') + '</div>';
+  return '<div class="react-pills">' + keys.map((e) => {
+    // v8.3: sticker reactions use short keys "s1".."s12" (server reaction keys
+    // cap at 8 chars) and render as the sticker image, not text.
+    const st = /^s\d+$/.test(e) ? stickerById(e) : null;
+    const inner = st
+      ? `<img class="sticker-react" src="/stickers/${st.file}" alt="${esc(st.label)}" />`
+      : esc(e);
+    return `<span class="rpill" data-emoji="${esc(e)}">${inner}<b>${r[e].length}</b></span>`;
+  }).join('') + '</div>';
 }
 
 function wireBubbleReactions(b, m) {
@@ -779,6 +1274,20 @@ function showReactPicker(m, b) {
     row.appendChild(btn);
   }
   pk.appendChild(row);
+  // v8.3: sticker reactions — same server reaction, short "sN" key.
+  if (state.stickers.length) {
+    const srow = document.createElement('div');
+    srow.className = 'react-sticker-row';
+    for (const st of state.stickers) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.title = st.label;
+      btn.innerHTML = `<img src="/stickers/${st.file}" alt="${esc(st.label)}" />`;
+      btn.onclick = (ev) => { ev.stopPropagation(); playStickerSound(st.id); reactTo(m, st.id); };
+      srow.appendChild(btn);
+    }
+    pk.appendChild(srow);
+  }
   if (canEditMessage(m)) {
     const eb = document.createElement('button');
     eb.type = 'button';
@@ -799,6 +1308,12 @@ function showReactPicker(m, b) {
   rp.textContent = '↩️ Reply';
   rp.onclick = (ev) => { ev.stopPropagation(); hideReactPicker(); startReply(m); };
   pk.appendChild(rp);
+  const sb = document.createElement('button');
+  sb.type = 'button';
+  sb.className = 'picker-star';
+  sb.textContent = isStarred(m) ? '★ Starred — tap to unstar' : '☆ Star message';
+  sb.onclick = (ev) => { ev.stopPropagation(); hideReactPicker(); toggleStar(m); };
+  pk.appendChild(sb);
   document.body.appendChild(pk);
   const r = b.getBoundingClientRect();
   pk.style.left = Math.max(8, Math.min(window.innerWidth - pk.offsetWidth - 8, r.left)) + 'px';
@@ -1292,6 +1807,17 @@ function handleWs(msg) {
       break;
     }
 
+    case 'reaction': {
+      // v8.3: DM reactions arrive over WS as type 'reaction' (server relay);
+      // same handling as the HTTP 'message-reaction' broadcast.
+      const m = state.active?.messages.find((x) => x.id === msg.msgId);
+      if (m) {
+        m.reactions = msg.reactions || {};
+        renderMessages();
+      }
+      break;
+    }
+
     case 'message-edited': {
       const m = state.active?.messages.find((x) => x.id === msg.messageId);
       if (m) {
@@ -1338,6 +1864,11 @@ function handleWs(msg) {
         state.active.messages = state.active.messages.filter((x) => x.tempId !== msg.tempId);
         renderMessages();
         alert("Couldn't send reply — the quoted message is gone.");
+      } else if (msg.error === 'too_large' && state.active) {
+        // v8.3: photo over the 1 MB server cap — drop the optimistic bubble.
+        state.active.messages = state.active.messages.filter((x) => x.tempId !== msg.tempId);
+        renderMessages();
+        alert('That photo is too large — the server caps media at 1 MB.');
       }
       break;
     }
@@ -1390,9 +1921,9 @@ function handleWs(msg) {
 // ---------------------------------------------------------------- status / stories (v7.2)
 
 const STATUS_BGS = [
-  'linear-gradient(135deg,#2dd4bf,#8b5cf6)', 'linear-gradient(135deg,#8b5cf6,#ec4899)',
-  'linear-gradient(135deg,#0ea5e9,#8b5cf6)', 'linear-gradient(135deg,#2dd4bf,#0ea5e9)',
-  'linear-gradient(135deg,#6366f1,#8b5cf6)', 'linear-gradient(135deg,#111122,#2a2a40)',
+  'linear-gradient(135deg,#ffb37c,#1b2a6b)', 'linear-gradient(135deg,#ff6f61,#0b5563)',
+  'linear-gradient(135deg,#c3b2f5,#1e4d2b)', 'linear-gradient(135deg,#ffb37c,#0b5563)',
+  'linear-gradient(135deg,#ff6f61,#1e4d2b)', 'linear-gradient(135deg,#111122,#2a2a40)',
 ];
 let scBg = 0;
 const st = { groups: [], mine: [], viewedIds: new Set() };
@@ -1645,11 +2176,623 @@ function fileToStatusImage(file) {
   });
 }
 
+// ---------------------------------------------------------------- v8.3: stickers
+
+async function loadStickers() {
+  try {
+    const res = await fetch('/stickers/stickers.json', { cache: 'no-store' });
+    const data = await res.json();
+    state.stickers = data.stickers || [];
+  } catch {
+    state.stickers = [];
+  }
+  renderStickerGrid();
+}
+
+function renderStickerGrid() {
+  const grid = $('sticker-grid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  for (const st of state.stickers) {
+    const cell = document.createElement('button');
+    cell.type = 'button';
+    cell.className = 'sticker-cell';
+    cell.innerHTML = `<img src="/stickers/${st.file}" alt="${esc(st.label)}" /><span>${esc(st.label)}</span>`;
+    cell.onclick = () => { playStickerSound(st.id); sendSticker(st); };
+    grid.appendChild(cell);
+  }
+}
+
+function playStickerSound(id) {
+  const st = stickerById(id);
+  if (!st || !st.sound) return;
+  try {
+    const a = new Audio('/stickers/' + st.sound);
+    a.volume = 0.6;
+    a.play().catch(() => {});
+  } catch {}
+}
+
+async function stickerToBase64(st) {
+  const res = await fetch('/stickers/' + st.file);
+  const blob = await res.blob();
+  return blobToBase64(blob);
+}
+
+async function sendSticker(st) {
+  if (!state.active) return;
+  hideStickerPicker();
+  let b64 = '';
+  try { b64 = await stickerToBase64(st); } catch { return; }
+  if (!b64) return;
+  const tempId = 't' + (++state.tempSeq);
+  const optimistic = {
+    id: null, tempId, senderId: state.me.id, body: 'sticker:' + st.id, kind: 'image',
+    data: b64, mime: 'image/png', status: 0, createdAt: Date.now(),
+  };
+  state.active.messages.push(optimistic);
+  renderMessages();
+  const payload = (state.active.kind === 'group')
+    ? { type: 'group-message', groupId: state.active.groupId, kind: 'image', data: b64, mime: 'image/png', text: 'sticker:' + st.id, tempId }
+    : { type: 'send', to: state.active.partnerId, kind: 'image', data: b64, mime: 'image/png', text: 'sticker:' + st.id, tempId };
+  if (!wsSend(payload)) {
+    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
+    renderMessages();
+    alert('Not connected — trying to reconnect…');
+  }
+}
+
+// ---------------------------------------------------------------- v8.3: photo send (attach menu)
+
+function fileToImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const max = 1280;
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale);
+      c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      let q = 0.82, out = c.toDataURL('image/jpeg', q);
+      while (out.length * 0.75 > 1024 * 1024 && q > 0.4) { q -= 0.15; out = c.toDataURL('image/jpeg', q); }
+      if (out.length * 0.75 > 1024 * 1024) return reject(new Error('Photo is too large (1 MB max).'));
+      resolve({ b64: out.split(',')[1], mime: 'image/jpeg' });
+    };
+    img.onerror = () => reject(new Error('Could not read that photo.'));
+    img.src = url;
+  });
+}
+
+async function sendPhoto(file) {
+  if (!state.active || !file) return;
+  let img;
+  try { img = await fileToImage(file); } catch (err) { alert(err.message); return; }
+  const tempId = 't' + (++state.tempSeq);
+  const optimistic = {
+    id: null, tempId, senderId: state.me.id, body: '', kind: 'image',
+    data: img.b64, mime: img.mime, status: 0, createdAt: Date.now(),
+  };
+  state.active.messages.push(optimistic);
+  renderMessages();
+  const payload = (state.active.kind === 'group')
+    ? { type: 'group-message', groupId: state.active.groupId, kind: 'image', data: img.b64, mime: img.mime, tempId }
+    : { type: 'send', to: state.active.partnerId, kind: 'image', data: img.b64, mime: img.mime, tempId };
+  if (!wsSend(payload)) {
+    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
+    renderMessages();
+    alert('Not connected — trying to reconnect…');
+  }
+}
+
+$('file-photo').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (f) sendPhoto(f);
+});
+
+// ---------------------------------------------------------------- v8.3: location (share mine / ask for theirs)
+
+function sendLocationMessage(lat, lng) {
+  if (!state.active) return;
+  const tempId = 't' + (++state.tempSeq);
+  const optimistic = {
+    id: null, tempId, senderId: state.me.id, body: '', kind: 'location',
+    data: JSON.stringify({ lat, lng }), status: 0, createdAt: Date.now(),
+  };
+  state.active.messages.push(optimistic);
+  renderMessages();
+  const payload = (state.active.kind === 'group')
+    ? { type: 'group-message', groupId: state.active.groupId, kind: 'location', data: { lat, lng }, tempId }
+    : { type: 'send', to: state.active.partnerId, kind: 'location', data: { lat, lng }, tempId };
+  if (!wsSend(payload)) {
+    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
+    renderMessages();
+    alert('Not connected — trying to reconnect…');
+  }
+}
+
+function shareMyLocation() {
+  if (!navigator.geolocation) { alert('Location is not supported in this browser.'); return; }
+  navigator.geolocation.getCurrentPosition(
+    (pos) => sendLocationMessage(pos.coords.latitude, pos.coords.longitude),
+    () => alert("Couldn't get your location — check the browser's location permission."),
+    { enableHighAccuracy: true, timeout: 10000 }
+  );
+}
+
+function sendLocationRequest() {
+  if (!state.active) return;
+  const text = LOC_REQ_PREFIX + ' — tap "Share my location" to send yours.';
+  const tempId = 't' + (++state.tempSeq);
+  const optimistic = {
+    id: null, tempId, senderId: state.me.id, body: text, status: 0, createdAt: Date.now(),
+  };
+  state.active.messages.push(optimistic);
+  renderMessages();
+  const payload = (state.active.kind === 'group')
+    ? { type: 'group-message', groupId: state.active.groupId, text, tempId }
+    : { type: 'send', to: state.active.partnerId, text, tempId };
+  if (!wsSend(payload)) {
+    state.active.messages = state.active.messages.filter((m) => m.tempId !== tempId);
+    renderMessages();
+    alert('Not connected — trying to reconnect…');
+  }
+}
+
+// ---------------------------------------------------------------- v8.3: attach menu + sticker picker
+
+function hideAttachMenu() { $('attach-menu').hidden = true; }
+function hideStickerPicker() { $('sticker-picker').hidden = true; }
+
+$('btn-attach').onclick = (e) => {
+  e.stopPropagation();
+  hideStickerPicker();
+  $('attach-menu').hidden = !$('attach-menu').hidden;
+};
+$('btn-sticker').onclick = (e) => {
+  e.stopPropagation();
+  hideAttachMenu();
+  const p = $('sticker-picker');
+  p.hidden = !p.hidden;
+  if (!p.hidden) renderStickerGrid();
+};
+document.addEventListener('click', (e) => {
+  if (!$('attach-menu').hidden && !e.target.closest('#attach-menu') && !e.target.closest('#btn-attach')) hideAttachMenu();
+  if (!$('sticker-picker').hidden && !e.target.closest('#sticker-picker') && !e.target.closest('#btn-sticker')) hideStickerPicker();
+});
+$('attach-menu').addEventListener('click', (e) => {
+  const item = e.target.closest('[data-attach]');
+  if (!item) return;
+  hideAttachMenu();
+  const kind = item.dataset.attach;
+  if (kind === 'photo') $('file-photo').click();
+  else if (kind === 'sticker') { $('sticker-picker').hidden = false; renderStickerGrid(); }
+  else if (kind === 'loc') shareMyLocation();
+  else if (kind === 'locreq') sendLocationRequest();
+  else if (kind === 'schedule') openScheduleModal();
+});
+
+// ---------------------------------------------------------------- v8.3: scheduled messages
+// Stored in localStorage (per user). They send only while this page is open
+// at the due time — the UI says so plainly. Text + optional photo; video is
+// not supported by the server (no video kind), so it is not offered.
+
+const SCHED_MAX_DAYS = 14;
+
+function schedKey() { return 'chatly.scheduled.' + (state.me ? state.me.id : 'anon'); }
+function loadScheduled() {
+  try { return JSON.parse(localStorage.getItem(schedKey()) || '[]'); } catch { return []; }
+}
+function saveScheduled(list) {
+  try { localStorage.setItem(schedKey(), JSON.stringify(list)); } catch {}
+}
+
+function schedTarget() {
+  if (!state.active) return null;
+  if (state.active.kind === 'group') {
+    return { kind: 'group', id: String(state.active.groupId), name: state.active.groupName || 'Group' };
+  }
+  return { kind: 'dm', id: state.active.partnerId, name: state.active.username };
+}
+
+function openScheduleModal() {
+  const t = schedTarget();
+  if (!t) { alert('Open a chat first, then schedule a message.'); return; }
+  const dt = $('sched-datetime');
+  const now = new Date(Date.now() + 5 * 60 * 1000);
+  const max = new Date(Date.now() + SCHED_MAX_DAYS * 24 * 60 * 60 * 1000);
+  const fmt = (d) => {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  dt.min = fmt(now);
+  dt.max = fmt(max);
+  dt.value = fmt(new Date(Date.now() + 60 * 60 * 1000));
+  $('sched-text').value = '';
+  $('file-sched-photo').value = '';
+  $('sched-photo-name').textContent = '';
+  $('schedule-modal').hidden = false;
+  setTimeout(() => $('sched-text').focus(), 50);
+}
+$('sched-close').onclick = () => { $('schedule-modal').hidden = true; };
+$('schedule-modal').addEventListener('click', (e) => { if (e.target.id === 'schedule-modal') $('schedule-modal').hidden = true; });
+$('file-sched-photo').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  $('sched-photo-name').textContent = f ? ('📷 ' + f.name) : '';
+});
+$('btn-schedule').onclick = () => openScheduleModal();
+
+let schedPhotoB64 = null, schedPhotoMime = null;
+$('sched-save').onclick = async () => {
+  const t = schedTarget();
+  if (!t) return;
+  const text = $('sched-text').value.trim();
+  const due = new Date($('sched-datetime').value).getTime();
+  if (!text && !$('file-sched-photo').files[0]) { alert('Type a message or add a photo.'); return; }
+  if (!due || due <= Date.now() + 60 * 1000) { alert('Pick a time at least a minute from now.'); return; }
+  if (due > Date.now() + SCHED_MAX_DAYS * 24 * 60 * 60 * 1000) { alert('You can schedule up to 14 days ahead.'); return; }
+  let photo = null;
+  const f = $('file-sched-photo').files[0];
+  if (f) {
+    try {
+      const img = await fileToImage(f);
+      photo = { b64: img.b64, mime: img.mime };
+    } catch (err) { alert(err.message); return; }
+  }
+  const list = loadScheduled();
+  list.push({
+    id: 'sched-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+    target: t, text, photo, dueAt: due, createdAt: Date.now(),
+  });
+  saveScheduled(list);
+  $('schedule-modal').hidden = true;
+  renderSchedList();
+  alert('Scheduled for ' + new Date(due).toLocaleString() + '.\nKeep this page open at that time and Chatly will send it.');
+};
+
+function startSchedTicker() {
+  if (state.schedTimer) return;
+  state.schedTimer = setInterval(runDueScheduled, 15000);
+  runDueScheduled();
+}
+
+function runDueScheduled() {
+  if (!state.me) return;
+  const now = Date.now();
+  let list = loadScheduled();
+  const due = list.filter((s) => s.dueAt <= now);
+  if (!due.length) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return; // retry next tick
+  for (const s of due) {
+    const tempId = 't' + (++state.tempSeq);
+    let payload;
+    if (s.photo) {
+      payload = s.target.kind === 'group'
+        ? { type: 'group-message', groupId: s.target.id, kind: 'image', data: s.photo.b64, mime: s.photo.mime, text: s.text || '', tempId }
+        : { type: 'send', to: s.target.id, kind: 'image', data: s.photo.b64, mime: s.photo.mime, text: s.text || '', tempId };
+    } else {
+      payload = s.target.kind === 'group'
+        ? { type: 'group-message', groupId: s.target.id, text: s.text, tempId }
+        : { type: 'send', to: s.target.id, text: s.text, tempId };
+    }
+    if (wsSend(payload)) {
+      list = list.filter((x) => x.id !== s.id);
+    }
+  }
+  saveScheduled(list);
+  renderSchedList();
+  loadChats();
+  loadGroups();
+}
+
+function renderSchedList() {
+  const box = $('sched-list');
+  if (!box) return;
+  const list = loadScheduled().sort((a, b) => a.dueAt - b.dueAt);
+  if (!list.length) { box.innerHTML = '<div class="set-empty">No scheduled messages.</div>'; return; }
+  box.innerHTML = '';
+  for (const s of list) {
+    const row = document.createElement('div');
+    row.className = 'sched-row';
+    const txt = document.createElement('div');
+    txt.className = 'sr-text';
+    const b = document.createElement('b');
+    b.textContent = (s.target.kind === 'group' ? '👥 ' : '') + s.target.name + ' · ' + new Date(s.dueAt).toLocaleString();
+    const sp = document.createElement('span');
+    sp.textContent = (s.photo ? '🖼️ ' : '') + (s.text || 'Photo');
+    txt.append(b, sp);
+    const cancel = document.createElement('button');
+    cancel.className = 'link-btn';
+    cancel.textContent = 'Cancel';
+    cancel.onclick = (ev) => {
+      ev.stopPropagation();
+      saveScheduled(loadScheduled().filter((x) => x.id !== s.id));
+      renderSchedList();
+    };
+    row.append(txt, cancel);
+    box.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------- v8.3: starred (pinned) messages
+// The server has no shared pin flag (it pins chats, not messages), so stars
+// are per-user and stored locally — they work on this device.
+
+function starredKey() { return 'chatly.starred.' + (state.me ? state.me.id : 'anon'); }
+function loadStarred() {
+  try { return JSON.parse(localStorage.getItem(starredKey()) || '[]'); } catch { return []; }
+}
+function saveStarred(list) {
+  try { localStorage.setItem(starredKey(), JSON.stringify(list)); } catch {}
+}
+function isStarred(m) {
+  return !!m && !!m.id && loadStarred().some((s) => String(s.id) === String(m.id) && s.scope === msgScope());
+}
+function toggleStar(m) {
+  if (!m || !m.id) return;
+  let list = loadStarred();
+  const scope = msgScope();
+  if (list.some((s) => String(s.id) === String(m.id) && s.scope === scope)) {
+    list = list.filter((s) => !(String(s.id) === String(m.id) && s.scope === scope));
+  } else {
+    const target = state.active.kind === 'group'
+      ? { kind: 'group', id: String(state.active.groupId), name: state.active.groupName || 'Group' }
+      : { kind: 'dm', id: state.active.partnerId, name: state.active.username };
+    list.unshift({
+      id: m.id, scope, target,
+      sender: m.senderUsername || m.sender || (m.senderId === state.me.id ? 'You' : 'user'),
+      snippet: m.kind === 'audio' ? '🎤 Voice note' : m.kind === 'image'
+        ? (stickerIdOf(m) ? '😀 Sticker' : '🖼️ Photo')
+        : m.kind === 'location' ? '📍 Location' : String(m.body || '').slice(0, 120),
+      createdAt: m.createdAt,
+    });
+    list = list.slice(0, 100);
+  }
+  saveStarred(list);
+  renderStarredList();
+}
+function renderStarredList() {
+  const box = $('starred-list');
+  if (!box) return;
+  const list = loadStarred();
+  if (!list.length) { box.innerHTML = '<div class="set-empty">No starred messages yet.<br />Long-press a message, then tap “Star message”.</div>'; return; }
+  box.innerHTML = '';
+  for (const s of list) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'starred-row';
+    row.innerHTML = `<span style="font-size:18px">⭐</span><span class="sr-text"><b>${esc(s.target.name)} · ${esc(s.sender)}</b><span>${esc(s.snippet)}</span></span>`;
+    row.onclick = async () => {
+      if (s.target.kind === 'group') await openGroup(s.target.id);
+      else {
+        const c = state.chats.find((x) => String(x.partner.id) === String(s.target.id));
+        await openChat(s.target.id, c ? c.partner.username : s.target.name);
+      }
+      jumpToMessage(s.id);
+    };
+    box.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------- v8.3: rich group descriptions
+// Formatting is lightweight markup stored in the group's description field
+// (server stores plain text, creator-only edit): **bold**, *italic*,
+// [text](https://…), lines starting with "- " become a list. Rendered in
+// group info on web; other clients see the plain markup text.
+
+function renderRichDesc(raw) {
+  let html = esc(String(raw || ''));
+  // links with custom text: [text](url)
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, t, u) =>
+    `<a href="${esc(u)}" target="_blank" rel="noopener">${t}</a>`);
+  // bold, then italic (avoid clobbering the link markup already inserted)
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+  // "- item" lines -> list
+  const lines = html.split('\n');
+  let out = '', inList = false;
+  for (const ln of lines) {
+    const item = ln.match(/^[-•]\s+(.*)$/);
+    if (item) {
+      if (!inList) { out += '<ul>'; inList = true; }
+      out += '<li>' + item[1] + '</li>';
+    } else {
+      if (inList) { out += '</ul>'; inList = false; }
+      out += ln + '<br />';
+    }
+  }
+  if (inList) out += '</ul>';
+  return out.replace(/(<br \/>)+$/, '');
+}
+
+function fmtWrap(textarea, before, after) {
+  const start = textarea.selectionStart, end = textarea.selectionEnd;
+  const val = textarea.value;
+  const sel = val.slice(start, end) || 'text';
+  textarea.value = val.slice(0, start) + before + sel + after + val.slice(end);
+  textarea.focus();
+  textarea.setSelectionRange(start + before.length, start + before.length + sel.length);
+}
+
+function openGroupDescEditor(g) {
+  closeGroupPanel();
+  const m = document.createElement('div');
+  m.id = 'gdesc-modal';
+  m.className = 'modal-overlay';
+  m.innerHTML = `
+    <div class="modal">
+      <div class="modal-head"><h3>Edit group description</h3>
+        <button class="icon-btn" id="gd-close" aria-label="Close">✕</button></div>
+      <div class="fmt-toolbar">
+        <button type="button" data-fmt="bold"><b>B</b> Bold</button>
+        <button type="button" data-fmt="italic"><i>I</i> Italic</button>
+        <button type="button" data-fmt="list">• List</button>
+        <button type="button" data-fmt="link">🔗 Link</button>
+      </div>
+      <textarea id="gd-text" rows="6" maxlength="500" placeholder="Tell members what this group is about…">${esc(g.description || '')}</textarea>
+      <p class="muted">Use **bold**, *italic*, "- item" for lists, and [text](https://…) for links.</p>
+      <button id="gd-save" class="btn-primary group-btn">Save description</button>
+    </div>`;
+  document.body.appendChild(m);
+  const ta = $('gd-text');
+  $('gd-close').onclick = () => { m.remove(); openGroupPanel(); };
+  m.addEventListener('click', (e) => { if (e.target === m) { m.remove(); openGroupPanel(); } });
+  m.querySelectorAll('[data-fmt]').forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.fmt;
+      if (k === 'bold') fmtWrap(ta, '**', '**');
+      else if (k === 'italic') fmtWrap(ta, '*', '*');
+      else if (k === 'link') fmtWrap(ta, '[', '](https://)');
+      else if (k === 'list') {
+        const start = ta.selectionStart;
+        ta.value = ta.value.slice(0, start) + '- ' + ta.value.slice(start);
+        ta.focus();
+      }
+    };
+  });
+  $('gd-save').onclick = async () => {
+    try {
+      await api('/api/groups/' + encodeURIComponent(g.groupId) + '/edit', {
+        method: 'POST', body: JSON.stringify({ description: ta.value.trim().slice(0, 500) }),
+      });
+      m.remove();
+      await loadGroups();
+      openGroupPanel();
+    } catch (err) { alert(err.message); }
+  };
+}
+
+// ---------------------------------------------------------------- v8.3: mention filter + in-chat search + list search
+
+$('btn-mentions').onclick = () => {
+  state.mentionOnly = !state.mentionOnly;
+  $('btn-mentions').classList.toggle('on', state.mentionOnly);
+  renderMessages();
+};
+
+$('input-listsearch').addEventListener('input', (e) => {
+  state.listQuery = e.target.value;
+  renderChats();
+});
+
+$('btn-convosearch').onclick = () => {
+  const bar = $('convosearch-bar');
+  bar.hidden = !bar.hidden;
+  if (!bar.hidden) $('input-convosearch').focus();
+  else { state.convoQuery = ''; applyConvoSearchMarks(); }
+};
+$('convosearch-close').onclick = () => {
+  $('convosearch-bar').hidden = true;
+  $('input-convosearch').value = '';
+  state.convoQuery = '';
+  applyConvoSearchMarks();
+};
+$('input-convosearch').addEventListener('input', (e) => {
+  state.convoQuery = e.target.value;
+  state.convoHits = [];
+  state.convoHitIdx = 0;
+  applyConvoSearchMarks();
+  if (state.convoHits.length) jumpToConvoHit(0);
+});
+$('input-convosearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && state.convoHits.length) {
+    e.preventDefault();
+    state.convoHitIdx = (state.convoHitIdx + 1) % state.convoHits.length;
+    jumpToConvoHit(state.convoHitIdx);
+  }
+});
+function applyConvoSearchMarks() {
+  const q = (state.convoQuery || '').trim().toLowerCase();
+  state.convoHits = [];
+  document.querySelectorAll('.bubble').forEach((el) => el.classList.remove('search-hit'));
+  if (!q || !state.active) { $('convosearch-count').textContent = ''; return; }
+  for (const m of state.active.messages) {
+    const body = String(m.body || '').toLowerCase();
+    if (body.includes(q)) state.convoHits.push(m.id);
+  }
+  $('convosearch-count').textContent = state.convoHits.length
+    ? `${state.convoHits.length} match${state.convoHits.length === 1 ? '' : 'es'}`
+    : 'No matches';
+}
+function jumpToConvoHit(idx) {
+  const id = state.convoHits[idx];
+  if (id == null) return;
+  document.querySelectorAll('.bubble').forEach((el) => el.classList.remove('search-hit'));
+  const el = document.querySelector(`.bubble[data-id="${id}"]`);
+  if (!el) return;
+  el.classList.add('search-hit');
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  $('convosearch-count').textContent = `${idx + 1} of ${state.convoHits.length}`;
+}
+
+// ---------------------------------------------------------------- v8.3: settings (segmented profile view)
+
+function renderSettingsLists() {
+  renderStarredList();
+  renderSchedList();
+  loadBlockedList();
+}
+
+async function loadBlockedList() {
+  const box = $('blocked-list');
+  if (!box) return;
+  try {
+    const data = await api('/api/blocked');
+    const names = data.blocked || [];
+    if (!names.length) { box.innerHTML = '<div class="set-empty">Nobody blocked.</div>'; return; }
+    box.innerHTML = '';
+    for (const n of names) {
+      const row = document.createElement('div');
+      row.className = 'set-row';
+      const lab = document.createElement('div');
+      lab.className = 'set-label';
+      lab.innerHTML = `<b>${esc(n)}</b>`;
+      const un = document.createElement('button');
+      un.className = 'link-btn';
+      un.textContent = 'Unblock';
+      un.onclick = async () => {
+        try { await api('/api/unblock', { method: 'POST', body: JSON.stringify({ username: n }) }); loadBlockedList(); }
+        catch (err) { alert(err.message); }
+      };
+      row.append(lab, un);
+      box.appendChild(row);
+    }
+  } catch {
+    box.innerHTML = '<div class="set-empty">Could not load blocked list.</div>';
+  }
+}
+
+$('btn-save-profile').onclick = async () => {
+  const btn = $('btn-save-profile');
+  btn.disabled = true;
+  try {
+    const data = await api('/api/set-profile', {
+      method: 'POST',
+      body: JSON.stringify({ name: $('set-name').value.trim(), bio: $('set-bio').value.trim() }),
+    });
+    if (state.meExtra) { state.meExtra.name = data.profile.name; state.meExtra.bio = data.profile.bio; }
+    $('profile-username').textContent = data.profile.name || state.me.username;
+    alert('Profile saved.');
+  } catch (err) { alert(err.message); }
+  btn.disabled = false;
+};
+
+for (const key of ['lastseen', 'photo', 'about']) {
+  $('set-privacy-' + key).addEventListener('change', async (e) => {
+    try {
+      await api('/api/set-privacy', { method: 'POST', body: JSON.stringify({ [key === 'lastseen' ? 'lastSeen' : key]: e.target.value }) });
+    } catch (err) { alert(err.message); }
+  });
+}
+
 // ---------------------------------------------------------------- profile / nav
 
 $('btn-back').onclick = () => { state.active = null; show('view-chats'); loadChats(); };
 $('btn-back-profile').onclick = () => show('view-chats');
-$('btn-profile').onclick = () => show('view-profile');
+$('btn-profile').onclick = () => { show('view-profile'); renderSettingsLists(); };
 
 // v7.0: chat export — download full DM history as text or JSON (server endpoint).
 $('btn-export').onclick = () => {
@@ -1666,21 +2809,38 @@ $('btn-export').onclick = () => {
 
 function renderProfile() {
   if (!state.me) return;
-  $('profile-username').textContent = state.me.username;
+  $('profile-username').textContent = (state.meExtra && state.meExtra.name) || state.me.username;
   const av = $('profile-avatar');
   av.style.background = avatarColor(state.me.username);
   av.textContent = state.me.username[0].toUpperCase();
+  // v8.3: settings fields from /api/me.
+  if (state.meExtra) {
+    $('profile-email').textContent = state.meExtra.email || '';
+    $('set-name').value = state.meExtra.name || state.me.username;
+    $('set-bio').value = state.meExtra.bio || '';
+    const priv = state.meExtra.privacy || {};
+    if (priv.lastSeen) $('set-privacy-lastseen').value = priv.lastSeen;
+    if (priv.photo) $('set-privacy-photo').value = priv.photo;
+    if (priv.about) $('set-privacy-about').value = priv.about;
+  }
+  renderSettingsLists();
 }
 
 $('btn-logout').onclick = async () => {
   try { await api('/api/logout', { method: 'POST' }); } catch {}
   state.me = null;
+  state.meExtra = null;
   state.active = null;
   state.chats = [];
+  state.groups = [];
   if (state.ws) { try { state.ws.close(); } catch {} }
   clearTimeout(state.wsTimer);
-  $('input-username').value = '';
+  clearInterval(state.schedTimer);
+  state.schedTimer = null;
+  $('input-login').value = '';
   $('input-password').value = '';
+  $('input-code').value = '';
+  showAuthStep('login');
   show('view-auth');
 };
 

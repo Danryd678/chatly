@@ -38,7 +38,7 @@ import express from 'express';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { createClient } from '@libsql/client';
-import { randomBytes, scryptSync, timingSafeEqual, createVerify } from 'node:crypto';
+import { randomBytes, scryptSync, timingSafeEqual, createVerify, createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
@@ -294,6 +294,20 @@ async function initDb() {
     expiry INTEGER NOT NULL
   );`);
 
+// --- v8.3 migrations: trusted devices (email + password login) ---------------
+// A device that has logged in once is trusted: later logins from it skip the
+// email code. An unknown device gets a code challenge after the password.
+// Only the SHA-256 of the device id is stored, never the id itself.
+  await db.execute(`
+  CREATE TABLE IF NOT EXISTS trusted_devices (
+    user_id INTEGER NOT NULL,
+    device_hash TEXT NOT NULL,
+    device_name TEXT,
+    created_at INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_hash)
+  );`);
+
 // --- v3.9 migrations: message delete (for everyone / for me) -----------------
   await ensureColumn('messages', 'deleted', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('group_messages', 'deleted', 'INTEGER NOT NULL DEFAULT 0');
@@ -409,6 +423,65 @@ function verifyPassword(password, stored) {
 
 function genCode() {
   return String(Math.floor(100000 + Math.random() * 900000)); // 6 digits
+}
+
+// ---------------------------------------------------------------- trusted devices (v8.3)
+// Login is email + password. A device that has logged in once is trusted:
+// later logins from it skip the email code. A new device gets a 6-digit code
+// sent to the account's email after the password checks out.
+
+function deviceHash(deviceId) {
+  return createHash('sha256').update(String(deviceId)).digest('hex');
+}
+
+async function isTrustedDevice(userId, deviceId) {
+  if (!deviceId) return false;
+  const row = await dbGet('SELECT user_id FROM trusted_devices WHERE user_id = ? AND device_hash = ?', [userId, deviceHash(deviceId)]);
+  return !!row;
+}
+
+async function trustDevice(userId, deviceId, deviceName) {
+  if (!userId || !deviceId) return;
+  const now = Date.now();
+  await dbRun(
+    `INSERT INTO trusted_devices (user_id, device_hash, device_name, created_at, last_seen)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, device_hash) DO UPDATE SET last_seen = excluded.last_seen, device_name = COALESCE(excluded.device_name, device_name)`,
+    [userId, deviceHash(deviceId), deviceName || null, now, now]
+  );
+}
+
+/** Send a 6-digit sign-in code to an email. Returns {ok:true} or {error}. */
+async function sendLoginCode(mail) {
+  const now = Date.now();
+  const last = lastCodeSent.get(mail) || 0;
+  if (now - last < 60000) return { error: 'too_soon' };
+  if (!smtpConfigured()) return { error: 'email_not_configured' };
+  const code = genCode();
+  await dbRun(
+    'INSERT INTO auth_codes (email, code, expiry) VALUES (?, ?, ?) ON CONFLICT(email) DO UPDATE SET code = excluded.code, expiry = excluded.expiry',
+    [mail, code, now + CODE_TTL_MS]
+  );
+  try {
+    await sendMail(mail, 'Your Chatly sign-in code', signInEmailText(code));
+  } catch (e) {
+    logMailError('login-code', e);
+    return { error: 'email_send_failed' };
+  }
+  lastCodeSent.set(mail, now);
+  return { ok: true };
+}
+
+/** Check a sign-in code. Returns 'ok' | 'bad_code' | 'expired'. Deletes on success. */
+async function verifyLoginCode(mail, codeStr) {
+  const row = await dbGet('SELECT * FROM auth_codes WHERE email = ?', [mail]);
+  if (!row || row.code !== codeStr) return 'bad_code';
+  if (row.expiry < Date.now()) {
+    await dbRun('DELETE FROM auth_codes WHERE email = ?', [mail]);
+    return 'expired';
+  }
+  await dbRun('DELETE FROM auth_codes WHERE email = ?', [mail]);
+  return 'ok';
 }
 
 async function newSession(userId) {
@@ -1412,6 +1485,7 @@ app.post('/api/register', rateLimit('register', 10), ah(async (req, res) => {
       throw e;
     }
     const user = await getUserByUsername(name);
+    await trustDevice(user.id, req.body.deviceId, req.body.deviceName);
     const token = await newSession(user.id);
     setSessionCookie(res, token);
     return res.json({ ok: true, user: { id: user.id, username: user.username } });
@@ -1462,22 +1536,35 @@ app.post('/api/register', rateLimit('register', 10), ah(async (req, res) => {
   res.json({ ok: true, email: mail, message: 'Verification code sent. Check your inbox.' });
 }));
 
-// POST /api/login {username|login, password} — `login` may be a username OR an
-// email address. {token, username} on success, cookie set for the web UI.
-// Legacy cookie flow keeps working; unverified accounts get 403.
+// POST /api/login {username|login, password, deviceId, deviceName, code?} — `login`
+// may be a username OR an email address. {token, username} on success, cookie set
+// for the web UI. Legacy cookie flow keeps working; unverified accounts get 403.
+// v8.3 trusted-device login: email + password is the sign-in. A device that has
+// logged in once is trusted and goes straight in — no code. A NEW device gets a
+// 6-digit code sent to the account's email after the password checks out;
+// entering it trusts that device. Legacy accounts with no email on file log in
+// directly and are told to add an email (needsEmail). Passwordless accounts
+// (email-code / Google / phone sign-ups) must set a password first.
 app.post('/api/login', rateLimit('login', 20), ah(async (req, res) => {
-  const { username, login, password } = req.body || {};
+  const { username, login, password, deviceId, deviceName, code } = req.body || {};
   const ident =
     typeof login === 'string' && login.trim()
       ? login.trim()
       : typeof username === 'string'
         ? username.trim()
         : '';
-  if (!ident || typeof password !== 'string') {
+  if (!ident || typeof password !== 'string' || !password) {
     return res.status(400).json({ error: 'bad_request', message: 'Username/email and password required.' });
   }
   const row = await getUserByUsername(ident) || await getUserByEmail(ident);
   if (!row || !verifyPassword(password, row.password_hash)) {
+    // A verified passwordless account (email-code / Google / phone sign-up)
+    // can never pass the password check — tell the client to send the user
+    // to set a password instead of a misleading "wrong password".
+    // (Account existence is already enumerable via /api/register's 409.)
+    if (row && row.verified && typeof row.password_hash === 'string' && row.password_hash.startsWith('passwordless:')) {
+      return res.status(403).json({ error: 'password_setup_required', email: row.email || null, message: 'This account has no password yet. Set one to sign in.' });
+    }
     return res.status(401).json({ error: 'bad_credentials', message: 'Wrong username or password.' });
   }
   if (!row.verified) {
@@ -1485,15 +1572,40 @@ app.post('/api/login', rateLimit('login', 20), ah(async (req, res) => {
       .status(403)
       .json({ error: 'not_verified', message: 'Please verify your email address first.' });
   }
-  const token = await newSession(row.id);
-  setSessionCookie(res, token);
-  res.json({
-    ok: true,
-    token,
-    username: row.username,
-    user: { id: row.id, username: row.username },
-    id: row.id,
-  });
+  // Legacy account with no email: nothing to send a code to, so it logs in
+  // directly. The client prompts the user to add an email (migration).
+  if (!row.email) {
+    const token = await newSession(row.id);
+    setSessionCookie(res, token);
+    return res.json({ ok: true, token, username: row.username, user: { id: row.id, username: row.username }, id: row.id, needsEmail: true });
+  }
+  const mail = normalizeEmail(row.email);
+  // Known device: straight in, no code.
+  if (deviceId && (await isTrustedDevice(row.id, deviceId))) {
+    await dbRun('UPDATE trusted_devices SET last_seen = ? WHERE user_id = ? AND device_hash = ?', [Date.now(), row.id, deviceHash(deviceId)]);
+    const token = await newSession(row.id);
+    setSessionCookie(res, token);
+    return res.json({ ok: true, token, username: row.username, user: { id: row.id, username: row.username, email: row.email }, id: row.id, trusted: true });
+  }
+  // A code was supplied with this attempt: check it, then trust the device.
+  if (typeof code === 'string' && code.trim()) {
+    const verdict = await verifyLoginCode(mail, code.trim());
+    if (verdict === 'bad_code') return res.status(400).json({ error: 'bad_code', message: 'Wrong verification code.' });
+    if (verdict === 'expired') return res.status(400).json({ error: 'expired', message: 'That code expired. Request a new one.' });
+    await trustDevice(row.id, deviceId, deviceName);
+    const token = await newSession(row.id);
+    setSessionCookie(res, token);
+    return res.json({ ok: true, token, username: row.username, user: { id: row.id, username: row.username, email: row.email }, id: row.id, trusted: true });
+  }
+  // Unknown device: send a code to the email and ask for it.
+  const sent = await sendLoginCode(mail);
+  if (sent.error === 'too_soon') {
+    return res.json({ ok: false, code_required: true, email: mail, tooSoon: true, message: 'A code was just sent to your email. Check your inbox.' });
+  }
+  if (sent.error) {
+    return res.status(422).json({ error: sent.error, message: 'Could not send the verification code. Try again.' });
+  }
+  return res.json({ ok: false, code_required: true, email: mail, message: 'This device is new — we sent a 6-digit code to your email.' });
 }));
 
 app.post('/api/logout', ah(async (req, res, next) => {
@@ -1702,7 +1814,7 @@ app.post('/api/auth/email/start', rateLimit('auth-email-start', 10), ah(async (r
 // step 2. Verifies the code, then finds or creates the account for the email
 // (shared with Google sign-in: same email = same account).
 app.post('/api/auth/email/verify', rateLimit('auth-email-verify', 20), ah(async (req, res) => {
-  const { email, code } = req.body || {};
+  const { email, code, deviceId, deviceName } = req.body || {};
   const mail = normalizeEmail(email);
   const codeStr = String(code || '').trim();
   if (!mail || !EMAIL_RE.test(mail)) {
@@ -1721,6 +1833,45 @@ app.post('/api/auth/email/verify', rateLimit('auth-email-verify', 20), ah(async 
   }
   await dbRun('DELETE FROM auth_codes WHERE email = ?', [mail]);
   const user = await findOrCreateUserByEmail(mail);
+  await trustDevice(user.id, deviceId, deviceName);
+  const token = await newSession(user.id);
+  setSessionCookie(res, token);
+  res.json({ ok: true, token, user: { id: user.id, username: user.username, email: user.email } });
+}));
+
+// POST /api/auth/set-password {email, code, password, deviceId?, deviceName?}
+// v8.3: accounts created without a password (email-code / Google / phone
+// sign-ups) set one here. The code proves ownership of the email; after this
+// the account signs in with email + password, and the device is trusted.
+app.post('/api/auth/set-password', rateLimit('set-password', 10), ah(async (req, res) => {
+  const { email, code, password, deviceId, deviceName } = req.body || {};
+  const mail = normalizeEmail(email);
+  const codeStr = String(code || '').trim();
+  if (!mail || !EMAIL_RE.test(mail)) {
+    return res.status(400).json({ error: 'invalid_email', message: 'That email address looks invalid.' });
+  }
+  if (!codeStr) {
+    return res.status(400).json({ error: 'bad_code', message: 'Verification code required.' });
+  }
+  if (typeof password !== 'string' || password.length < 6 || password.length > 200) {
+    return res.status(400).json({ error: 'weak_password', message: 'Password must be at least 6 characters.' });
+  }
+  const verdict = await verifyLoginCode(mail, codeStr);
+  if (verdict === 'bad_code') {
+    return res.status(400).json({ error: 'bad_code', message: 'Wrong verification code.' });
+  }
+  if (verdict === 'expired') {
+    return res.status(400).json({ error: 'expired', message: 'That code expired. Request a new one.' });
+  }
+  const user = await getUserByEmail(mail);
+  if (!user) {
+    return res.status(400).json({ error: 'no_account', message: 'No account with that email.' });
+  }
+  if (!(typeof user.password_hash === 'string' && user.password_hash.startsWith('passwordless:'))) {
+    return res.status(409).json({ error: 'already_set', message: 'This account already has a password. Log in with it.' });
+  }
+  await dbRun('UPDATE users SET password_hash = ? WHERE id = ?', [hashPassword(password), user.id]);
+  await trustDevice(user.id, deviceId, deviceName);
   const token = await newSession(user.id);
   setSessionCookie(res, token);
   res.json({ ok: true, token, user: { id: user.id, username: user.username, email: user.email } });
@@ -1755,7 +1906,7 @@ app.post('/api/auth/phone', rateLimit('auth-phone', 20), ah(async (req, res) => 
 // Also completes a pending email change when `email` matches the account's
 // pending_email (email becomes the new address, pending fields cleared).
 app.post('/api/verify-email', rateLimit('verify', 20), ah(async (req, res) => {
-  const { email, code } = req.body || {};
+  const { email, code, deviceId, deviceName } = req.body || {};
   const mail = normalizeEmail(email);
   const codeStr = String(code || '').trim();
   // Look up by current email OR by a pending new address (email change flow).
@@ -1775,6 +1926,7 @@ app.post('/api/verify-email', rateLimit('verify', 20), ah(async (req, res) => {
       'UPDATE users SET email = ?, verified = 1, pending_email = NULL, pending_code = NULL, pending_expiry = NULL WHERE id = ?',
       [mail, user.id]
     );
+    await trustDevice(user.id, deviceId, deviceName);
     const token = await newSession(user.id);
     setSessionCookie(res, token);
     return res.json({ ok: true, token, username: user.username, emailChanged: true });
@@ -1794,6 +1946,7 @@ app.post('/api/verify-email', rateLimit('verify', 20), ah(async (req, res) => {
       .json({ error: 'expired', message: 'That code expired. Request a new one.' });
   }
   (await dbRun('UPDATE users SET verified = 1, verify_code = NULL, verify_expiry = NULL WHERE id = ?', [user.id]));
+  await trustDevice(user.id, deviceId, deviceName);
   const token = await newSession(user.id);
   setSessionCookie(res, token);
   res.json({ ok: true, token, username: user.username });
@@ -2112,7 +2265,7 @@ app.get('/api/blocked', ah(async (req, res) => {
 
 // --- groups -----------------------------------------------------------------
 
-const GROUP_MAX_MEMBERS = 50;
+const GROUP_MAX_MEMBERS = 1500;
 
 app.post('/api/groups/create', ah(async (req, res) => {
   const user = await getApiUser(req);
